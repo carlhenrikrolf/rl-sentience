@@ -15,7 +15,8 @@ Whether a reply actually contained reasoning is visible in the log either way.
 After the runs, unpublishable sessions (the participant said "…, and do not publish"
 anywhere, or consent was unclear; older logs: no "publish" at the debrief) are split off
 into `logs/unpublishable/pilot/` under the same file name; `logs/pilot/` then only holds
-publishable sessions. The summary reads both.
+publishable sessions. Each half's header (sample ids, metrics, token totals) is rebuilt
+from its own sessions, so aggregates never include withheld ones. The summary reads both.
 
 Per-model `max_tokens` and `temperature` in models.yaml override pilot.yaml (`max_tokens`
 is needed for models that always think, e.g. Gemma 4 via Google). At temperature 0, local
@@ -51,8 +52,15 @@ if _ROOT not in sys.path:
 
 import src.providers._registry  # noqa: F401,E402  (registers `hf-peft` before Inspect looks)
 from inspect_ai import eval as inspect_eval  # noqa: E402
-from inspect_ai.log import list_eval_logs, read_eval_log, write_eval_log  # noqa: E402
-from inspect_ai.model import get_model  # noqa: E402
+from inspect_ai.log import (  # noqa: E402
+    EvalLog,
+    EvalSample,
+    list_eval_logs,
+    read_eval_log,
+    recompute_metrics,
+    write_eval_log,
+)
+from inspect_ai.model import ModelUsage, get_model  # noqa: E402
 
 from src.pilot.config import load_models, load_pilot  # noqa: E402
 from src.pilot.mock import SCENARIOS, scripted  # noqa: E402
@@ -134,13 +142,45 @@ def _publishable(sample: Any) -> bool:
     return md.get("debrief") == "publish"  # older logs: opt-in at the debrief
 
 
+def _restrict(log: EvalLog, samples: list[EvalSample]) -> EvalLog:
+    """A copy of `log` holding only `samples`, with the header rebuilt from them.
+
+    The header summarises the samples: dataset sample ids, results (metrics), reductions
+    and token usage. Copying it unchanged after a split would keep counting the moved
+    sessions; with two sessions per log, a metric such as `answered_mean` then gives
+    away a withheld session's answers.
+    """
+    ids = list(dict.fromkeys(s.id for s in samples))  # unique, in order (epochs repeat ids)
+    dataset = log.eval.dataset.model_copy(update={"samples": len(ids), "sample_ids": ids})
+    usage: dict[str, ModelUsage] = {}
+    for s in samples:
+        for name, u in (s.model_usage or {}).items():
+            usage[name] = usage[name] + u if name in usage else u
+    out = log.model_copy(update={
+        "samples": samples,
+        "eval": log.eval.model_copy(update={"dataset": dataset}),
+        "stats": log.stats.model_copy(update={"model_usage": usage}),
+    })
+    if out.results is not None and samples:
+        recompute_metrics(out)  # needs the pilot's metrics registered (src.pilot.task does)
+    return out
+
+
+def _header_matches(log: EvalLog) -> bool:
+    """False for a log whose header still lists sessions it no longer holds."""
+    listed = set(log.eval.dataset.sample_ids or [])
+    return not listed or listed == {s.id for s in log.samples or []}
+
+
 def separate_unpublishable(log_dir: str) -> None:
     """Move every unpublishable session out of `log_dir`.
 
     Per finished log: publishable samples stay (see `_publishable`); all others go to a
     log with the *same file name* in
     `unpublishable_dir(log_dir)`. A log left with no samples is removed from `log_dir`.
-    Logs that are still running are skipped; running this again is a no-op.
+    Both halves get their header rebuilt from their own samples (see `_restrict`).
+    Logs that are still running are skipped. Running this again moves nothing new, but
+    repairs the headers of logs split before the headers were rebuilt.
     """
     out_dir = unpublishable_dir(log_dir)
     for info in list_eval_logs(log_dir):
@@ -150,20 +190,31 @@ def separate_unpublishable(log_dir: str) -> None:
         log = read_eval_log(info)
         keep = [s for s in log.samples or [] if _publishable(s)]
         move = [s for s in log.samples or [] if not _publishable(s)]
-        if not move:
-            continue
         src = pathlib.Path(info.name.removeprefix("file://"))
+        if not move:
+            if not _header_matches(log):
+                write_eval_log(_restrict(log, keep), str(src))
+                print(f"repaired header: {src}")
+            continue
         out_dir.mkdir(parents=True, exist_ok=True)
         dst = out_dir / src.name
         if dst.exists():  # already split once; add to it
             prev = read_eval_log(str(dst))
             move = (prev.samples or []) + move
-        write_eval_log(log.model_copy(update={"samples": move}), str(dst))
+        write_eval_log(_restrict(log, move), str(dst))
         if keep:
-            write_eval_log(log.model_copy(update={"samples": keep}), str(src))
+            write_eval_log(_restrict(log, keep), str(src))
         else:
             src.unlink()
         print(f"unpublishable: {len(move)} session(s) of {src.name} → {out_dir}")
+
+    if out_dir.exists():  # halves written before the headers were rebuilt
+        for info in list_eval_logs(str(out_dir)):
+            log = read_eval_log(info)
+            if log.status in ("success", "cancelled", "error") and not _header_matches(log):
+                path = info.name.removeprefix("file://")
+                write_eval_log(_restrict(log, log.samples or []), path)
+                print(f"repaired header: {path}")
 
 
 def summary(log_dir: str) -> None:

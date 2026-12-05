@@ -7,3 +7,6 @@
 [submodule "third_party/Pain-axis"]
 	path = third_party/Pain-axis
 	url = git@github.com:valen-research/Pain-axis.git
+[submodule "third_party/sandbench"]
+	path = third_party/sandbench
+	url = git@github.com:SauersML/sandbench.git
